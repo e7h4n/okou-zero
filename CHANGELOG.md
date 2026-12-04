@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/e7h4n/okou-zero/compare/v0.3.0...v0.4.0) (2026-12-04)
+
+
+### Features
+
+* add F/X/Z/C navigation and hold/double-tap Enter voice controls ([#39](https://github.com/e7h4n/okou-zero/issues/39)) ([f8fbaa5](https://github.com/e7h4n/okou-zero/commit/f8fbaa5893d7d4f28a8635b98e96c0366eb695ea))
+
 ## [0.3.0](https://github.com/e7h4n/okou-zero/compare/v0.2.34...v0.3.0) (2026-11-27)
 
 
