@@ -74,6 +74,26 @@ lv_obj_t *folded_sheet(lv_obj_t *parent, int x, int y, int width, int height) {
     lv_obj_set_style_text_color(sheet, lv_color_hex(on_sheet), 0);
     return sheet;
 }
+Key navigation_key(const Input &input) {
+    if (input.key != Key::text || input.ctrl || input.text.size() != 1)
+        return input.key;
+    switch (input.text[0]) {
+    case 'f':
+    case 'F':
+        return Key::up;
+    case 'x':
+    case 'X':
+        return Key::down;
+    case 'z':
+    case 'Z':
+        return Key::left;
+    case 'c':
+    case 'C':
+        return Key::right;
+    default:
+        return input.key;
+    }
+}
 } // namespace
 UI::UI(lv_display_t *display) {
     root_ = lv_display_get_screen_active(display);
@@ -204,7 +224,9 @@ void UI::reset_account() {
     acknowledged_messages_.clear();
     navigation_ = {};
     turn_direction_ = 0;
-    busy = recording = uncertain = submitting = voice_pending = voice_working = false;
+    busy = recording = recording_locked = uncertain = submitting = voice_pending = voice_working =
+        false;
+    clear_enter_gesture();
 }
 void UI::complete_send(const std::string &id, const SendResult &result) {
     if (thread_id == id) {
@@ -268,21 +290,73 @@ void UI::open_thread(const std::string &id) {
     navigation_ = {};
     turn_direction_ = 0;
     uncertain = false;
+    recording_locked = false;
+    clear_enter_gesture();
     page = Page::chat;
 }
-Action UI::handle(const Input &input) {
-    if (input.key == Key::quit)
+void UI::clear_enter_gesture() {
+    enter_armed_ = false;
+    enter_pressed_at_ = {};
+    enter_last_tap_ = {};
+}
+Action UI::begin_recording(bool locked) {
+    clear_enter_gesture();
+    recording_waveform.clear();
+    recording_started = {};
+    recording = voice_working = busy = true;
+    recording_locked = locked;
+    status.clear();
+    return Action::start_recording;
+}
+Action UI::finish_recording(std::chrono::steady_clock::time_point now) {
+    clear_enter_gesture();
+    recording_locked = false;
+    if (recording_too_short(now)) {
+        recording = false;
+        voice_working = busy = true;
+        status = "Recording too short";
+        return Action::skip_short_recording;
+    }
+    send_started_ = lv_tick_get();
+    recording = false;
+    voice_pending = voice_working = busy = true;
+    status = "Sending voice message...";
+    return Action::voice;
+}
+Action UI::tick(std::chrono::steady_clock::time_point now) {
+    if (page != Page::chat || !enter_armed_ || recording || busy || voice_pending || submitting ||
+        uncertain || thread_id.empty()) {
+        enter_armed_ = false;
+        enter_pressed_at_ = {};
+        return Action::none;
+    }
+    if (now - enter_pressed_at_ >= enter_hold_delay)
+        return begin_recording(false);
+    return Action::none;
+}
+std::chrono::steady_clock::time_point UI::gesture_deadline() const {
+    return enter_armed_ ? enter_pressed_at_ + enter_hold_delay
+                        : std::chrono::steady_clock::time_point::max();
+}
+Action UI::handle(const Input &input, std::chrono::steady_clock::time_point now) {
+    if (input.key == Key::quit) {
+        clear_enter_gesture();
         return Action::quit;
+    }
     if (input.key == Key::workspace) {
         if (recording || voice_pending || submitting || busy)
             return Action::none;
+        clear_enter_gesture();
         page = Page::settings;
         selected = 0;
         return Action::none;
     }
-    if (input.key == Key::reload && !busy && !recording && !voice_pending)
+    if (input.key == Key::reload && !busy && !recording && !voice_pending) {
+        clear_enter_gesture();
         return Action::refresh;
+    }
     if (page == Page::setup) {
+        clear_enter_gesture();
         if ((input.key == Key::text || input.key == Key::space) && client_id_input.size() < 512)
             client_id_input += input.text;
         if (input.key == Key::backspace)
@@ -294,6 +368,7 @@ Action UI::handle(const Input &input) {
         return Action::none;
     }
     if (page == Page::login) {
+        clear_enter_gesture();
         if (input.key == Key::space && user_code.empty() && !busy)
             orbit_->nudge();
         if (input.key == Key::enter && !busy)
@@ -303,31 +378,46 @@ Action UI::handle(const Input &input) {
         return Action::none;
     }
     if (page == Page::chat) {
+        if (input.key == Key::enter_cancel) {
+            clear_enter_gesture();
+            if (recording) {
+                recording = false;
+                recording_locked = false;
+                voice_working = busy = true;
+                return Action::discard_recording;
+            }
+            return Action::none;
+        }
+        if (input.key == Key::enter_up) {
+            if (recording && !recording_locked)
+                return finish_recording(now);
+            if (enter_armed_) {
+                enter_armed_ = false;
+                enter_pressed_at_ = {};
+                enter_last_tap_ = now;
+            }
+            return Action::none;
+        }
         if (input.key == Key::enter && !input.shift && !input.ctrl && !thread_id.empty()) {
             if (recording) {
-                if (recording_too_short()) {
-                    recording = false;
-                    voice_working = busy = true;
-                    status = "Recording too short";
-                    return Action::skip_short_recording;
-                }
-                send_started_ = lv_tick_get();
-                recording = false;
-                voice_pending = voice_working = busy = true;
-                status = "Sending voice message...";
-                return Action::voice;
+                if (recording_locked)
+                    return finish_recording(now);
+                return Action::none;
             }
             if (!busy && !voice_pending && !submitting && !uncertain) {
-                recording_waveform.clear();
-                recording_started = {};
-                recording = voice_working = busy = true;
-                status.clear();
-                return Action::start_recording;
+                if (enter_last_tap_ != std::chrono::steady_clock::time_point{} &&
+                    now - enter_last_tap_ <= enter_double_tap_window)
+                    return begin_recording(true);
+                enter_armed_ = true;
+                enter_pressed_at_ = now;
+                enter_last_tap_ = {};
             }
+            return Action::none;
         }
-        if ((input.key == Key::escape && (recording || (voice_pending && !busy))) ||
-            (input.key == Key::enter_cancel && recording)) {
+        clear_enter_gesture();
+        if (input.key == Key::escape && (recording || (voice_pending && !busy))) {
             recording = false;
+            recording_locked = false;
             voice_working = busy = true;
             return Action::discard_recording;
         }
@@ -348,24 +438,27 @@ Action UI::handle(const Input &input) {
             return Action::none;
         if (turn_direction_)
             render();
-        if (input.key == Key::up || input.key == Key::page_up)
-            navigation_.scroll(input.key == Key::page_up ? -3 * reading_line_ : -reading_line_);
-        else if (input.key == Key::down || input.key == Key::page_down)
-            navigation_.scroll(input.key == Key::page_down ? 3 * reading_line_ : reading_line_);
-        else if (input.key == Key::left || input.key == Key::right) {
+        const Key nav = navigation_key(input);
+        if (nav == Key::up || nav == Key::page_up)
+            navigation_.scroll(nav == Key::page_up ? -3 * reading_line_ : -reading_line_);
+        else if (nav == Key::down || nav == Key::page_down)
+            navigation_.scroll(nav == Key::page_down ? 3 * reading_line_ : reading_line_);
+        else if (nav == Key::left || nav == Key::right) {
             const int previous = navigation_.position();
-            navigation_.jump(input.key == Key::right);
+            navigation_.jump(nav == Key::right);
             turn_direction_ = navigation_.position() - previous;
         }
         return Action::none;
     }
+    clear_enter_gesture();
     if (input.key == Key::escape) {
         page = Page::chat;
         return Action::none;
     }
-    if (input.key == Key::up)
+    const Key nav = navigation_key(input);
+    if (nav == Key::up)
         selected = std::max(selected - 1, 0);
-    if (input.key == Key::down)
+    if (nav == Key::down)
         selected = std::min(selected + 1, 3);
     if (input.key == Key::enter && !busy) {
         if (selected == 0)
@@ -381,8 +474,8 @@ Action UI::handle(const Input &input) {
     return Action::none;
 }
 bool UI::update_safe() const {
-    return !busy && !recording && !voice_pending && !voice_working && !submitting && !uncertain &&
-           client_id_input.empty();
+    return !busy && !recording && !enter_armed_ && !voice_pending && !voice_working &&
+           !submitting && !uncertain && client_id_input.empty();
 }
 bool UI::recording_too_short(std::chrono::steady_clock::time_point now) const {
     return recording_started == std::chrono::steady_clock::time_point{} ||
@@ -477,7 +570,8 @@ void UI::render_voice() {
     animate_redraw(wave, 20);
     orbit_->show(recording ? OrbitScene::record : OrbitScene::wait);
     if (recording)
-        footer_hint("Enter to send", "Esc to cancel");
+        footer_hint(recording_locked ? "Locked · Enter to send" : "Release Enter to send",
+                    "Esc to cancel");
     else
         footer_hint("Submitting recording");
 }
@@ -518,7 +612,7 @@ void UI::render_thinking() {
     orbit_->sky(body_);
     type(body_, "Thinking.", 10, 44, 170, ink, display_font_, 38);
     orbit_->show(OrbitScene::wait);
-    footer_hint("", "Enter to record");
+    footer_hint("", "Hold / 2x Enter");
 }
 void UI::render_reader() {
     // Keep the original message positions to associate user events with the following reply.
@@ -735,20 +829,21 @@ void UI::render() {
         if (lv_obj_get_child_count(footer_))
             return;
         if (!status.empty() && status != "Message accepted")
-            footer_hint(status, thread_id.empty() || busy ? "" : "Enter to record");
+            footer_hint(status, thread_id.empty() || busy ? "" : "Hold / 2x Enter");
         else if (thread_id.empty())
             footer_hint("Ctrl+L  Retry", "Ctrl+W  Settings");
         else if (messages.empty())
-            footer_hint("Ctrl+W  Settings", "Enter to record");
+            footer_hint("Ctrl+W  Settings", "Hold / 2x Enter");
         else
-            footer_hint("↑ ↓  Scroll    ← →  History", "Enter to record");
+            footer_hint("↑ ↓  Scroll    ← →  History", "Hold / 2x Enter");
     }
 }
 void UI::demo(const std::string &screen) {
     org_id = "Demo workspace";
     battery = {72, true};
     busy = false;
-    submitting = recording = voice_pending = uncertain = voice_working = false;
+    submitting = recording = recording_locked = voice_pending = uncertain = voice_working = false;
+    clear_enter_gesture();
     status.clear();
     update_message.clear();
     user_code.clear();
@@ -801,8 +896,9 @@ void UI::demo(const std::string &screen) {
                  "camera battery.\nConfirm your train ticket.\nMessage your team.\nPick up your "
                  "keys.",
                  false, "2026-11-24 11:08"}};
-        } else if (screen == "recording") {
+        } else if (screen == "recording" || screen == "recording-locked") {
             recording = true;
+            recording_locked = screen == "recording-locked";
             recording_started = std::chrono::steady_clock::now();
         } else if (screen == "update") {
             page = Page::settings;

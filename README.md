@@ -1,7 +1,8 @@
 # Okou
 
 A native Okou client for the **M5Stack Cardputer Zero**. It opens one conversation
-per account and workspace. Tap Enter to record and tap it again to send.
+per account and workspace. Hold Enter to talk, or double-tap Enter to lock hands-free
+recording and tap Enter again to send.
 The folded reader shows one Markdown reply at a time, with its local send time and
 an index of earlier replies. The built-in interface is in English. Messages use
 their original language.
@@ -55,12 +56,12 @@ See [release and update details](docs/updates.md).
 
 | Key | Action |
 | --- | --- |
-| Up / down | Scroll the current reply one line, or select a settings item |
-| Left / right | Jump to the beginning / end of the reply, then to the older / newer reply |
+| Up / down (or `F` / `X`) | Scroll the current reply one line, or select a settings item |
+| Left / right (or `Z` / `C`) | Jump to the beginning / end of the reply, then to the older / newer reply |
 | Page Up / Page Down | Scroll the current reply three lines |
 | Space on the welcome screen | Send Okou on a short orbit |
 | Enter in settings | Open the selected action |
-| Enter in chat | Tap to record. Tap again to send (recordings under 1s are skipped). |
+| Enter in chat | Hold to push-to-talk (release to send), or double-tap to lock recording (tap Enter to send). Single tap does nothing; recordings under 1s are skipped. |
 | Volume up / down, Mute | Adjust system output by 10%, or toggle mute. The screen briefly shows the resulting level. |
 | Ctrl+R | Retry a retained recording or failed voice message |
 | Esc while recording/recovering | Discard recording and retained voice work |

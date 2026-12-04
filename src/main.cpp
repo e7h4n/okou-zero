@@ -561,7 +561,7 @@ int main(int argc, char **argv) {
             else if (arg == "--help") {
                 std::cout << "Okou Zero\n  --version\n  --config PATH\n  --demo [--demo-screen "
                              "tour|welcome|login|expired|empty|chat|history|recording|"
-                             "sending|sent|"
+                             "recording-locked|sending|sent|"
                              "uncertain|saved|offline|settings|update]\n  --screenshot PATH "
                              "(simulator only)\n "
                              " --self-test-ui\n";
@@ -625,34 +625,96 @@ int main(int argc, char **argv) {
             ui.reconcile_send(ui.thread_id, false);
             check(!ui.uncertain);
             ui.demo("sent");
-            check(ui.handle({Key::enter, {}}) == Action::start_recording && ui.recording);
-            check(ui.handle({Key::enter, {}}) == Action::skip_short_recording && !ui.recording &&
-                  !ui.voice_pending && !ui.submitting && ui.status == "Recording too short");
+            auto t = std::chrono::steady_clock::now();
+            // Single quick tap does nothing.
+            check(ui.handle({Key::enter, {}}, t) == Action::none && !ui.recording);
+            check(!ui.update_safe());
+            check(ui.handle({Key::enter_up, {}}, t + std::chrono::milliseconds(80)) ==
+                      Action::none &&
+                  !ui.recording && ui.update_safe());
+            check(ui.tick(t + std::chrono::seconds(1)) == Action::none && !ui.recording);
+            // Hold Enter for push-to-talk; release before 1s skips, release after 1s sends.
+            t += std::chrono::seconds(2);
+            check(ui.handle({Key::enter, {}}, t) == Action::none && !ui.recording);
+            check(ui.tick(t + enter_hold_delay - std::chrono::milliseconds(1)) == Action::none &&
+                  !ui.recording);
+            check(ui.tick(t + enter_hold_delay) == Action::start_recording && ui.recording &&
+                  !ui.recording_locked);
+            ui.recording_started = t + enter_hold_delay;
             ui.voice_working = ui.busy = false;
-            check(ui.handle({Key::enter, {}}) == Action::start_recording && ui.recording);
-            ui.recording_started =
-                std::chrono::steady_clock::now() - std::chrono::milliseconds(500);
+            check(ui.handle({Key::enter_up, {}},
+                            ui.recording_started + std::chrono::milliseconds(500)) ==
+                      Action::skip_short_recording &&
+                  !ui.recording && !ui.voice_pending && !ui.submitting &&
+                  ui.status == "Recording too short");
+            ui.voice_working = ui.busy = false;
+            t += std::chrono::seconds(2);
+            check(ui.handle({Key::enter, {}}, t) == Action::none);
+            check(ui.tick(t + enter_hold_delay) == Action::start_recording && ui.recording &&
+                  !ui.recording_locked);
+            ui.recording_started = t + enter_hold_delay;
             ui.voice_working = ui.busy = false;
             check(ui.recording_too_short(ui.recording_started + std::chrono::milliseconds(999)));
             check(!ui.recording_too_short(ui.recording_started + std::chrono::seconds(1)));
-            check(ui.handle({Key::enter, {}}) == Action::skip_short_recording && !ui.recording &&
-                  !ui.voice_pending && !ui.submitting && ui.status == "Recording too short");
-            ui.voice_working = ui.busy = false;
-            check(ui.handle({Key::enter, {}}) == Action::start_recording && ui.recording);
-            ui.recording_started = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-            ui.voice_working = ui.busy = false;
-            check(ui.handle({Key::enter, {}}) == Action::voice && !ui.recording &&
-                  ui.voice_pending);
-            check(ui.handle({Key::enter, {}}) == Action::none);
+            check(ui.handle({Key::enter_up, {}}, ui.recording_started + std::chrono::seconds(1)) ==
+                      Action::voice &&
+                  !ui.recording && ui.voice_pending);
+            check(ui.handle({Key::enter, {}}, t + std::chrono::seconds(4)) == Action::none);
+            // Double-tap Enter locks recording; release keeps recording, next Enter sends.
             ui.demo("history");
-            check(ui.handle({Key::enter, {}}) == Action::start_recording);
-            check(ui.handle({Key::escape, {}}) == Action::discard_recording);
+            t += std::chrono::seconds(10);
+            check(ui.handle({Key::enter, {}}, t) == Action::none);
+            check(ui.handle({Key::enter_up, {}}, t + std::chrono::milliseconds(60)) ==
+                  Action::none);
+            check(ui.handle({Key::enter, {}}, t + std::chrono::milliseconds(200)) ==
+                      Action::start_recording &&
+                  ui.recording && ui.recording_locked);
+            check(ui.handle({Key::enter_up, {}}, t + std::chrono::milliseconds(260)) ==
+                      Action::none &&
+                  ui.recording && ui.recording_locked);
+            ui.recording_started = t + std::chrono::milliseconds(200);
+            ui.voice_working = ui.busy = false;
+            check(ui.handle({Key::enter, {}}, ui.recording_started + std::chrono::seconds(1)) ==
+                      Action::voice &&
+                  !ui.recording && !ui.recording_locked && ui.voice_pending);
+            // Esc discards locked recording; enter_cancel disarms pending hold.
+            ui.demo("history");
+            t += std::chrono::seconds(5);
+            check(ui.handle({Key::enter, {}}, t) == Action::none);
+            check(ui.handle({Key::enter_cancel, {}}, t + std::chrono::milliseconds(50)) ==
+                  Action::none);
+            check(ui.tick(t + enter_hold_delay) == Action::none && !ui.recording);
+            check(ui.handle({Key::enter, {}}, t + std::chrono::seconds(1)) == Action::none);
+            check(ui.tick(t + std::chrono::seconds(1) + enter_hold_delay) ==
+                      Action::start_recording &&
+                  ui.recording);
+            check(ui.handle({Key::escape, {}}, t + std::chrono::seconds(2)) ==
+                  Action::discard_recording);
             check(!ui.recording && ui.page == Page::chat);
+            // Native F/X/Z/C navigation works in chat and settings, while setup keeps typing.
             ui.demo("history");
+            ui.render();
+            check(ui.handle({Key::text, "x"}) == Action::none);
+            check(ui.handle({Key::text, "f"}) == Action::none);
+            check(ui.handle({Key::text, "z"}) == Action::none);
+            check(ui.handle({Key::text, "c"}) == Action::none);
             ui.handle({Key::escape, {}, false, false});
-            check(ui.page == Page::settings);
+            check(ui.page == Page::settings && ui.selected == 0);
+            ui.handle({Key::text, "x"});
+            check(ui.selected == 1);
+            ui.handle({Key::text, "f"});
+            check(ui.selected == 0);
             ui.handle({Key::escape, {}, false, false});
             check(ui.page == Page::chat);
+            ui.page = Page::setup;
+            ui.client_id_input.clear();
+            ui.handle({Key::text, "f"});
+            ui.handle({Key::text, "x"});
+            ui.handle({Key::text, "z"});
+            ui.handle({Key::text, "c"});
+            check(ui.client_id_input == "fxzc");
+            ui.client_id_input.clear();
+            ui.page = Page::chat;
             ui.recording = true;
             ui.render();
             ui.update_recording_clock();
@@ -765,35 +827,13 @@ int main(int argc, char **argv) {
             if (awaiting_first_screen)
                 backlight.wake();
             awaiting_first_screen = false;
-            for (auto input : inputs) {
-                if (updater.installing())
-                    continue;
-                if (input.key == Key::volume_up || input.key == Key::volume_down ||
-                    input.key == Key::mute) {
-                    if (!demo)
-                        volume.press(input.key);
-                    continue;
-                }
-                if (input.key == Key::update) {
-                    if (updater.view().status == UpdateStatus::ready) {
-                        if (!ui.update_safe())
-                            ui.update_message = "Finish the current action before updating";
-                        else {
-                            updater.start(true, OKOU_ZERO_VERSION);
-                            ui.update_message = update_hint(updater.view());
-                        }
-                        dirty = true;
-                    }
-                    continue;
-                }
-                auto action = ui.handle(input);
-                dirty = true;
+            auto dispatch = [&](Action action) {
                 if (action == Action::quit) {
                     running = false;
-                    break;
+                    return;
                 }
                 if (!engine)
-                    continue;
+                    return;
                 if (action != Action::none)
                     ui.busy = true;
                 switch (action) {
@@ -827,6 +867,40 @@ int main(int argc, char **argv) {
                 default:
                     break;
                 }
+            };
+            for (auto input : inputs) {
+                if (updater.installing())
+                    continue;
+                if (input.key == Key::volume_up || input.key == Key::volume_down ||
+                    input.key == Key::mute) {
+                    if (!demo)
+                        volume.press(input.key);
+                    continue;
+                }
+                if (input.key == Key::update) {
+                    if (updater.view().status == UpdateStatus::ready) {
+                        if (!ui.update_safe())
+                            ui.update_message = "Finish the current action before updating";
+                        else {
+                            updater.start(true, OKOU_ZERO_VERSION);
+                            ui.update_message = update_hint(updater.view());
+                        }
+                        dirty = true;
+                    }
+                    continue;
+                }
+                auto action = ui.handle(input, now);
+                dirty = true;
+                dispatch(action);
+                if (!running)
+                    break;
+            }
+            if (running && !updater.installing()) {
+                auto timed = ui.tick(now);
+                if (timed != Action::none) {
+                    dirty = true;
+                    dispatch(timed);
+                }
             }
             if (ui.recording || updater.installing())
                 backlight.wake();
@@ -854,7 +928,8 @@ int main(int argc, char **argv) {
             // The device can block on evdev; SDL events have no pollable descriptor.
             auto deadline =
                 std::min({device ? next_battery_read : now + milliseconds(33), backlight.deadline(),
-                          ui.volume_deadline(), steady_clock::now() + milliseconds(lv_delay)});
+                          ui.volume_deadline(), ui.gesture_deadline(),
+                          steady_clock::now() + milliseconds(lv_delay)});
             const auto wall = duration_cast<milliseconds>(system_clock::now().time_since_epoch());
             deadline = std::min(deadline, steady_clock::now() + (minutes(1) - wall % minutes(1)));
             if (volume.pending())

@@ -15,6 +15,7 @@ enum class Key {
     volume_down,
     mute,
     enter,
+    enter_up,
     enter_cancel,
     backspace,
     escape,

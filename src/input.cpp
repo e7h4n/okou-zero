@@ -158,6 +158,14 @@ std::vector<Input> Keyboard::poll(bool wake_only) {
             }
             if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
                 result.push_back({Key::enter_cancel, {}});
+            if (event.type == SDL_KEYUP) {
+                if (event.key.keysym.sym == SDLK_RETURN || event.key.keysym.sym == SDLK_KP_ENTER) {
+                    auto mod = event.key.keysym.mod;
+                    result.push_back(
+                        {Key::enter_up, {}, (mod & KMOD_SHIFT) != 0, (mod & KMOD_CTRL) != 0});
+                }
+                continue;
+            }
             if (event.type != SDL_KEYDOWN)
                 continue;
             auto mod = event.key.keysym.mod;
@@ -299,6 +307,8 @@ std::vector<Input> Keyboard::poll(bool wake_only) {
         if (event.code == KEY_ENTER || event.code == KEY_KPENTER) {
             if (event.value == 1)
                 result.push_back({Key::enter, {}, shift_, ctrl_});
+            else if (event.value == 0)
+                result.push_back({Key::enter_up, {}, shift_, ctrl_});
             continue;
         }
         if (!event.value ||

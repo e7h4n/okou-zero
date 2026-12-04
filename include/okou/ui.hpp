@@ -9,6 +9,8 @@
 
 namespace okou {
 class PocketOrbit;
+inline constexpr std::chrono::milliseconds enter_hold_delay{250};
+inline constexpr std::chrono::milliseconds enter_double_tap_window{400};
 enum class Page { login, setup, chat, settings };
 enum class Action {
     none,
@@ -32,13 +34,16 @@ class UI {
     std::string update_message;
     BatteryStatus battery;
     RecordingWaveform recording_waveform;
-    bool busy = false, recording = false, uncertain = false;
+    bool busy = false, recording = false, recording_locked = false, uncertain = false;
     bool submitting = false, voice_pending = false, voice_working = false;
     std::chrono::steady_clock::time_point recording_started{};
     int selected = 0;
     explicit UI(lv_display_t *display);
     ~UI();
-    Action handle(const Input &input);
+    Action handle(const Input &input,
+                  std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    Action tick(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    std::chrono::steady_clock::time_point gesture_deadline() const;
     void render();
     void show_volume(VolumeStatus volume);
     void dismiss_expired_volume();
@@ -80,6 +85,12 @@ class UI {
     std::time_t clock_minute_ = -1;
     int turn_direction_ = 0;
     int reading_line_ = 22;
+    bool enter_armed_ = false;
+    std::chrono::steady_clock::time_point enter_pressed_at_{};
+    std::chrono::steady_clock::time_point enter_last_tap_{};
+    void clear_enter_gesture();
+    Action begin_recording(bool locked);
+    Action finish_recording(std::chrono::steady_clock::time_point now);
     void render_voice();
     RecordingWaveform::Overview sending_wave_;
     uint32_t send_started_ = 0;
