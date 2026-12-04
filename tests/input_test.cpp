@@ -38,7 +38,7 @@ int main() {
         check(events.size() == 1 && events[0].key == Key::enter);
         emit(EV_KEY, KEY_ENTER, 0);
         events = keyboard.poll();
-        check(events.empty());
+        check(events.size() == 1 && events[0].key == Key::enter_up);
         emit(EV_SYN, SYN_DROPPED, 0);
         emit(EV_KEY, KEY_ENTER, 0); // Discard the out-of-sync release.
         emit(EV_SYN, SYN_REPORT, 0);
@@ -68,7 +68,7 @@ int main() {
         emit(EV_KEY, KEY_ENTER, 1);
         emit(EV_KEY, KEY_ENTER, 0);
         events = keyboard.poll();
-        check(events.size() == 1 && events[0].key == Key::enter);
+        check(events.size() == 2 && events[0].key == Key::enter && events[1].key == Key::enter_up);
         close(ports[0]);
         close(ports[1]);
         std::string text = "a中🙂";
