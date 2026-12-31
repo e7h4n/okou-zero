@@ -4,25 +4,11 @@
 #include <algorithm>
 #include <alsa/asoundlib.h>
 #include <array>
-#include <cstring>
-#include <limits>
 #include <thread>
 
 namespace okou {
 namespace {
 constexpr std::size_t max_samples = static_cast<std::size_t>(voice_sample_rate) * 60U * 10U;
-void le16(std::vector<std::uint8_t> &out, std::uint16_t n) {
-    out.push_back(static_cast<std::uint8_t>(n));
-    out.push_back(static_cast<std::uint8_t>(n >> 8));
-}
-void le32(std::vector<std::uint8_t> &out, std::uint32_t n) {
-    le16(out, static_cast<std::uint16_t>(n));
-    le16(out, static_cast<std::uint16_t>(n >> 16));
-}
-void literal(std::vector<std::uint8_t> &out, const char *s) {
-    for (int i = 0; i < 4; ++i)
-        out.push_back(static_cast<std::uint8_t>(s[i]));
-}
 int pcm16le(const std::uint8_t *bytes) {
     const int bits = bytes[0] | (static_cast<int>(bytes[1]) << 8);
     return bits < 32768 ? bits : bits - 65536;
@@ -33,31 +19,6 @@ void require_alsa(int result) {
         throw std::runtime_error("ALSA capture configuration failed");
 }
 } // namespace
-std::vector<std::uint8_t> wav(const std::vector<std::int16_t> &pcm) {
-    constexpr auto limit = (std::numeric_limits<std::uint32_t>::max() - 36ULL) / 2ULL;
-    if (pcm.size() > limit)
-        throw std::length_error("PCM exceeds RIFF size limit");
-    const auto bytes = static_cast<std::uint32_t>(pcm.size() * 2ULL);
-    std::vector<std::uint8_t> out;
-    out.reserve(44ULL + bytes);
-    literal(out, "RIFF");
-    le32(out, 36U + bytes);
-    literal(out, "WAVE");
-    literal(out, "fmt ");
-    le32(out, 16);
-    le16(out, 1);
-    le16(out, 1);
-    le32(out, voice_sample_rate);
-    le32(out, voice_sample_rate * 2U);
-    le16(out, 2);
-    le16(out, 16);
-    literal(out, "data");
-    le32(out, bytes);
-    for (auto sample : pcm)
-        le16(out, static_cast<std::uint16_t>(sample));
-    return out;
-}
-
 struct AudioCapture::Impl {
     explicit Impl(std::string name) : device(std::move(name)) {}
     std::string device;
@@ -65,23 +26,24 @@ struct AudioCapture::Impl {
     std::atomic_bool stop{false};
     std::thread worker;
     snd_pcm_t *handle = nullptr;
-    std::vector<std::int16_t> samples;
     bool failed = false; // Worker writes; owner reads only after join.
 
-    void loop(RecordingWaveform &waveform) noexcept {
+    void loop(RecordingWaveform &waveform, const Consume &consume) noexcept {
         // ALSA S16_LE describes device bytes; decode explicitly for big-endian hosts.
         std::array<unsigned char, 1024> buffer{};
-        while (!stop.load() && samples.size() < max_samples) {
+        std::array<std::int16_t, 512> pcm{};
+        std::size_t captured = 0;
+        while (!stop.load() && captured < max_samples) {
             const auto frames = snd_pcm_readi(handle, buffer.data(), buffer.size() / 2);
             if (frames > 0) {
-                const auto count = std::min({static_cast<std::size_t>(frames), buffer.size() / 2,
-                                             max_samples - samples.size()});
+                const auto count = std::min(
+                    {static_cast<std::size_t>(frames), buffer.size() / 2, max_samples - captured});
                 try {
-                    for (std::size_t i = 0; i < count; ++i) {
-                        samples.push_back(
-                            static_cast<std::int16_t>(pcm16le(buffer.data() + 2 * i)));
-                    }
-                    waveform.append(samples.data() + samples.size() - count, count);
+                    for (std::size_t i = 0; i < count; ++i)
+                        pcm[i] = static_cast<std::int16_t>(pcm16le(buffer.data() + 2 * i));
+                    waveform.append(pcm.data(), count);
+                    consume(pcm.data(), count);
+                    captured += count;
                 } catch (...) {
                     failed = true;
                     break;
@@ -104,33 +66,36 @@ struct AudioCapture::Impl {
                 break;
             }
         }
+        // Release the microphone even if the engine is waiting for the network.
+        close_device();
     }
-    void join() noexcept {
-        stop.store(true);
-        if (worker.joinable())
-            worker.join();
+    void close_device() noexcept {
         if (handle) {
             snd_pcm_drop(handle);
             snd_pcm_close(handle);
             handle = nullptr;
         }
     }
+    void join() noexcept {
+        stop.store(true);
+        if (worker.joinable())
+            worker.join();
+        else
+            close_device(); // Initialization failed before the capture thread started.
+    }
 };
 AudioCapture::AudioCapture(std::string device) : impl_(std::make_unique<Impl>(std::move(device))) {}
 AudioCapture::~AudioCapture() {
     cancel();
 }
-void AudioCapture::start(RecordingWaveform &waveform) {
+void AudioCapture::start(RecordingWaveform &waveform, Consume consume) {
     std::lock_guard<std::mutex> lock(impl_->lifecycle);
     if (impl_->worker.joinable())
         throw std::logic_error("Finish or cancel the previous recording first");
     if (impl_->device.empty())
         throw std::invalid_argument("Capture device is empty");
-    impl_->samples.clear();
     impl_->failed = false;
     impl_->stop.store(false);
-    // Reserve the exact cap, avoiding geometric growth beyond ten minutes of PCM.
-    impl_->samples.reserve(max_samples);
     require_alsa(snd_pcm_open(&impl_->handle, impl_->device.c_str(), SND_PCM_STREAM_CAPTURE,
                               SND_PCM_NONBLOCK));
     try {
@@ -152,27 +117,26 @@ void AudioCapture::start(RecordingWaveform &waveform) {
         require_alsa(snd_pcm_hw_params(impl_->handle, raw));
         require_alsa(snd_pcm_prepare(impl_->handle));
         waveform.clear();
-        impl_->worker = std::thread([p = impl_.get(), &waveform] { p->loop(waveform); });
+        impl_->worker = std::thread([p = impl_.get(), &waveform, consume = std::move(consume)] {
+            p->loop(waveform, consume);
+        });
     } catch (...) {
         impl_->join();
         throw;
     }
 }
-std::vector<std::int16_t> AudioCapture::finish() {
+void AudioCapture::request_stop() {
+    impl_->stop.store(true);
+}
+void AudioCapture::finish() {
     std::lock_guard<std::mutex> lock(impl_->lifecycle);
     impl_->join();
-    if (impl_->failed) {
-        std::vector<std::int16_t>().swap(impl_->samples);
+    if (impl_->failed)
         throw std::runtime_error("ALSA recording failed; recording discarded");
-    }
-    auto result = std::move(impl_->samples);
-    impl_->samples.clear();
-    return result;
 }
 void AudioCapture::cancel() {
     std::lock_guard<std::mutex> lock(impl_->lifecycle);
     impl_->join();
-    std::vector<std::int16_t>().swap(impl_->samples);
     impl_->failed = false;
 }
 } // namespace okou

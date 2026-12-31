@@ -95,9 +95,9 @@ class Engine {
     std::shared_ptr<Session> session_;
     std::unique_ptr<Realtime> realtime_;
     RecordingWaveform &waveform_;
-    std::unique_ptr<AudioCapture> audio_;
-    std::vector<std::int16_t> voice_pcm_;
-    std::string voice_file_id_;
+    AudioCapture audio_;
+    std::shared_ptr<VoiceRecording> recording_;
+    bool staging_paused_ = false;
     std::string voice_thread_;
     std::atomic_bool voice_cancelled_{false};
     std::mutex mutex_;
@@ -166,9 +166,42 @@ class Engine {
             });
     }
 
+    void stage_voice(const std::shared_ptr<VoiceRecording> &recording) {
+        if (recording != recording_ || voice_cancelled_ || recording->sealed() || staging_paused_ ||
+            stopping_)
+            return;
+        auto s = std::atomic_load(&session_);
+        try {
+            std::lock_guard<std::mutex> guard(s->io);
+            ensure(*s);
+            recording->stage(*s->client);
+        } catch (const std::exception &ex) {
+            // Leave the batch at the head of the queue for the user's send.
+            staging_paused_ = true;
+            diagnostics::log_error(diagnostics::Stage::voice, ex);
+        }
+    }
+    void discard_recording() {
+        audio_.cancel();
+        voice_thread_.clear();
+        auto recording = std::move(recording_);
+        if (!recording)
+            return;
+        auto s = std::atomic_load(&session_);
+        try {
+            std::lock_guard<std::mutex> guard(s->io);
+            if (s->client)
+                recording->discard(*s->client);
+        } catch (const std::exception &ex) {
+            // Abandoned batches also expire on the server.
+            diagnostics::log_error(diagnostics::Stage::voice, ex);
+        }
+    }
+
   public:
     Engine(Config config, RecordingWaveform &waveform, UiWake &wake)
-        : wake_(wake), session_(std::make_shared<Session>(std::move(config))), waveform_(waveform) {
+        : wake_(wake), session_(std::make_shared<Session>(std::move(config))), waveform_(waveform),
+          audio_(session_->config.capture_device) {
         worker_ = std::thread([this] {
             while (!stopping_) {
                 std::function<void()> task;
@@ -191,14 +224,14 @@ class Engine {
     }
     ~Engine() {
         stopping_ = true;
+        audio_.request_stop();
         auto s = std::atomic_load(&session_);
         s->cancelled = true;
         cv_.notify_all();
         if (worker_.joinable())
             worker_.join();
         realtime_.reset();
-        if (audio_)
-            audio_->cancel();
+        audio_.cancel();
     }
     bool drain(UI &ui) {
         std::deque<Update> batch;
@@ -390,17 +423,25 @@ class Engine {
         });
     }
     void voice(bool finish, const std::string &thread_id) {
-        if (!finish)
+        // Stop reading ALSA even when the engine is waiting for an upload.
+        if (finish)
+            audio_.request_stop();
+        else
             voice_cancelled_ = false;
         enqueue([this, finish, thread_id] {
             auto s = std::atomic_load(&session_);
             try {
                 if (!finish) {
-                    voice_thread_ = thread_id;
-                    audio_ = std::make_unique<AudioCapture>(s->config.capture_device);
                     if (voice_cancelled_)
                         return;
-                    audio_->start(waveform_);
+                    voice_thread_ = thread_id;
+                    staging_paused_ = false;
+                    recording_ = std::make_shared<VoiceRecording>();
+                    audio_.start(waveform_, [this, recording = recording_](const std::int16_t *pcm,
+                                                                           std::size_t count) {
+                        if (recording->append(pcm, count))
+                            enqueue([this, recording] { stage_voice(recording); });
+                    });
                     emit([this, started = std::chrono::steady_clock::now()](UI &ui) {
                         if (voice_cancelled_ || !ui.recording)
                             return;
@@ -410,34 +451,20 @@ class Engine {
                     });
                     return;
                 }
-                if (voice_thread_ != thread_id)
+                if (!recording_ || voice_thread_ != thread_id)
                     throw std::runtime_error("Recording belongs to another chat");
-                if (audio_) {
-                    voice_pcm_ = audio_->finish();
-                    audio_.reset();
-                }
-                if (voice_cancelled_ || stopping_) {
-                    voice_pcm_ = std::vector<std::int16_t>();
-                    return;
-                }
-                if (voice_file_id_.empty()) {
-                    if (voice_pcm_.empty()) {
-                        voice_pcm_ = std::vector<std::int16_t>();
-                        voice_thread_.clear();
-                        emit([](UI &ui) {
-                            ui.recording = ui.voice_pending = ui.voice_working = ui.submitting =
-                                ui.busy = false;
-                            ui.status = "No audio recorded";
-                        });
+                if (!recording_->sealed()) {
+                    audio_.finish();
+                    if (voice_cancelled_ || stopping_)
                         return;
-                    }
-                    if (voice_recording_too_short(voice_pcm_.size())) {
-                        voice_pcm_ = std::vector<std::int16_t>();
+                    const auto samples = recording_->seal();
+                    if (voice_recording_too_short(samples)) {
+                        recording_.reset();
                         voice_thread_.clear();
-                        emit([](UI &ui) {
+                        emit([samples](UI &ui) {
                             ui.recording = ui.voice_pending = ui.voice_working = ui.submitting =
                                 ui.busy = false;
-                            ui.status = "Recording too short";
+                            ui.status = samples ? "Recording too short" : "No audio recorded";
                         });
                         return;
                     }
@@ -451,18 +478,17 @@ class Engine {
                 {
                     std::lock_guard<std::mutex> guard(s->io);
                     ensure(*s);
-                    if (!s->client->has_pending_send(thread_id) && voice_file_id_.empty()) {
-                        voice_file_id_ = s->client->upload_voice(voice_pcm_);
-                        voice_pcm_ = std::vector<std::int16_t>();
+                    if (s->client->has_pending_send(thread_id)) {
+                        result = {"", true};
+                    } else {
+                        const auto file = recording_->finish(*s->client);
+                        if (voice_cancelled_ || stopping_)
+                            return;
+                        result = s->client->send_voice(thread_id, file);
                     }
-                    if (voice_cancelled_ || stopping_)
-                        return;
-                    result = voice_file_id_.empty()
-                                 ? SendResult{"", true}
-                                 : s->client->send_voice(thread_id, voice_file_id_);
                 }
-                voice_pcm_ = std::vector<std::int16_t>();
-                voice_file_id_.clear();
+                recording_.reset();
+                voice_thread_.clear();
                 emit([id = thread_id, result = std::move(result)](UI &ui) {
                     ui.complete_send(id, result);
                     ui.busy = false;
@@ -471,12 +497,9 @@ class Engine {
                 });
                 refresh_history();
             } catch (const std::exception &ex) {
-                if (audio_) {
-                    audio_->cancel();
-                    audio_.reset();
-                }
-                bool retained =
-                    (!voice_pcm_.empty() || !voice_file_id_.empty()) && !voice_cancelled_;
+                const bool retained = recording_ && recording_->sealed() && !voice_cancelled_;
+                if (!retained)
+                    discard_recording();
                 error(ex, diagnostics::Stage::voice);
                 emit([retained](UI &ui) {
                     ui.recording = ui.voice_working = ui.submitting = ui.busy = false;
@@ -489,14 +512,9 @@ class Engine {
     }
     void cancel_voice(std::string status = "Recording discarded") {
         voice_cancelled_ = true;
+        audio_.request_stop();
         enqueue([this, status = std::move(status)]() mutable {
-            if (audio_) {
-                audio_->cancel();
-                audio_.reset();
-            }
-            voice_pcm_ = std::vector<std::int16_t>();
-            voice_file_id_.clear();
-            voice_thread_.clear();
+            discard_recording();
             emit([status = std::move(status)](UI &ui) {
                 ui.recording = ui.voice_pending = ui.voice_working = ui.busy = false;
                 ui.submitting = false;
@@ -507,13 +525,7 @@ class Engine {
     void logout(bool switch_workspace) {
         enqueue([this, switch_workspace] {
             realtime_.reset();
-            if (audio_) {
-                audio_->cancel();
-                audio_.reset();
-            }
-            voice_pcm_ = std::vector<std::int16_t>();
-            voice_file_id_.clear();
-            voice_thread_.clear();
+            discard_recording();
             auto s = std::atomic_load(&session_);
             {
                 std::lock_guard<std::mutex> guard(s->io);

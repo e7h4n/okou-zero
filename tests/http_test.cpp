@@ -215,10 +215,10 @@ void tests() {
         CHECK(!e.uncertain &&
               std::string(e.what()) == "Okou access tokens require the MCP endpoint");
     }
-    for (const auto *target : {"https://api.okou.ai/upload",
-                               "https://account.r2.cloudflarestorage.com.example.invalid/file"}) {
+    for (const auto *target :
+         {"https://api.okou.ai/upload", "https://account.r2.cloudflarestorage.com/file"}) {
         auto e = error([&] { h.request("PUT", target, "audio"); });
-        CHECK(!e.uncertain && std::string(e.what()) == "Voice uploads require an R2 endpoint");
+        CHECK(!e.uncertain && std::string(e.what()) == "Direct uploads are not supported");
     }
     CHECK(!error([&] {
                h.request("GET", "https://example.invalid", {}, "x\r\nX-Evil: 1");

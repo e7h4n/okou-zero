@@ -104,7 +104,7 @@ class Client {
     std::string fixed_thread_id();
     std::vector<Message> history(const std::string &thread_id);
     bool has_pending_send(const std::string &thread_id) const;
-    std::string upload_voice(const std::vector<std::int16_t> &pcm);
+    std::string upload_voice_chunk(const Json &chunk);
     SendResult send_voice(const std::string &thread_id, const std::string &file_id);
     Json realtime_token();
     static std::string uuid();
@@ -139,14 +139,32 @@ inline constexpr std::size_t min_voice_samples =
 constexpr bool voice_recording_too_short(std::size_t samples) noexcept {
     return samples < min_voice_samples;
 }
-std::vector<std::uint8_t> wav(const std::vector<std::int16_t> &pcm);
+class VoiceRecording {
+  public:
+    VoiceRecording();
+    ~VoiceRecording();
+    // Capture thread only. True means a batch is available for the engine.
+    bool append(const std::int16_t *pcm, std::size_t count);
+    // Engine thread only. Stage may run during capture. Seal after joining it.
+    bool stage(Client &client);
+    std::size_t seal();
+    bool sealed() const;
+    std::string finish(Client &client);
+    void discard(Client &client);
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 class RecordingWaveform;
 class AudioCapture {
   public:
     explicit AudioCapture(std::string device);
     ~AudioCapture();
-    void start(RecordingWaveform &waveform);
-    std::vector<std::int16_t> finish();
+    using Consume = std::function<void(const std::int16_t *, std::size_t)>;
+    void start(RecordingWaveform &waveform, Consume consume);
+    void request_stop();
+    void finish();
     void cancel();
 
   private:
