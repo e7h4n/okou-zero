@@ -18,7 +18,7 @@ Ubuntu 24.04 (amd64 or arm64):
 
 ```sh
 sudo apt-get install cmake ninja-build g++ libcurl4-openssl-dev libssl-dev \
-  zlib1g-dev nlohmann-json3-dev libasound2-dev libasound2-plugins libpulse-dev libsdl2-dev libfreetype-dev fonts-noto-cjk \
+  zlib1g-dev nlohmann-json3-dev libasound2-dev libopus-dev libasound2-plugins libpulse-dev libsdl2-dev libfreetype-dev fonts-noto-cjk \
   python3 openssl sudo
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOKOU_ZERO_DESKTOP=ON
 cmake --build build --parallel 2
@@ -81,9 +81,13 @@ organization on Clerk's browser approval page.
 
 ## Conversation storage
 
-The client retains a bounded window of conversation history. Failed uploads keep
-the recording in memory for explicit retry. If an upload has completed, retry
-reuses its file ID. Exiting the app loses this in-memory recovery state.
+The client retains a bounded window of conversation history. While you speak,
+it uploads five-second batches of private Opus audio through Okou MCP. Only
+Send posts a message. Esc discards the recording and requests cleanup.
+
+If an upload fails, Ctrl+R resumes from the last acknowledged batch. A completed
+upload reuses its file ID. Recovery requires the same app session and an
+unexpired upload. Unfinished uploads expire after an hour of inactivity.
 
 Before sending, the client writes a private identity record scoped to the account,
 workspace, API origin and thread. An ambiguous response blocks further sends

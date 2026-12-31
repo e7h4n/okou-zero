@@ -105,7 +105,7 @@ assets are granted. No BSL application implementation is copied.
 
 ## Dynamically linked system dependencies
 
-libcurl, OpenSSL, zlib, ALSA and FreeType are provided by the target system and
+libcurl, OpenSSL, zlib, ALSA, libopus and FreeType are provided by the target system and
 are not copied into the package. SDL2 is used only by the desktop simulator.
 Their license notices are available in the corresponding distribution packages
 under `/usr/share/doc`. The device font is supplied by `fonts-noto-cjk`, not

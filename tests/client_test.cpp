@@ -8,6 +8,8 @@
 #include <iostream>
 #include <mutex>
 #include <netinet/in.h>
+#include <openssl/evp.h>
+#include <opus/opus.h>
 #include <sstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -576,33 +578,50 @@ void voice_history_test() {
           "Promoted voice retains its original send ID");
     f.server.finish();
 }
+void check_opus_packet(const std::string &text) {
+    // 32 kbit/s CBR produces an 80-byte packet with one Base64 padding byte.
+    check(text.size() == 108 && text.back() == '=', "base64 packet length");
+    unsigned char packet[81];
+    check(EVP_DecodeBlock(packet, reinterpret_cast<const unsigned char *>(text.data()),
+                          text.size()) == 81,
+          "base64 Opus packet");
+    check(opus_packet_get_nb_channels(packet) == 1 &&
+              opus_packet_get_nb_samples(packet, 80, 16000) == 320,
+          "mono 20 ms Opus");
+}
 void voice_message_test() {
+    Json prefix, tail;
     Fixture f;
-    const auto upload_url = f.server.origin() + "/storage/voice?signature=a%2Bb";
     f.server.start({
         [&](const Request &r) {
-            api_request(r, "POST", "prepare_voice_upload");
-            check(Json::parse(r.body) == Json({{"filename", "recording.wav"}, {"size", 48}}),
-                  "prepare private WAV");
-            return json({{"id", clip_id},
-                         {"uploadUrl", upload_url},
-                         {"uploadHeaders", {{"x-amz-meta-test", "signed"}}}});
-        },
-        [](const Request &r) {
-            check(r.method == "PUT" && r.target == "/storage/voice?signature=a%2Bb",
-                  "PUT preserves signed URL");
-            check(!r.headers.count("authorization") && !r.headers.count("x-client-type"),
-                  "OAuth credentials stay on the API origin");
-            check(r.headers.at("content-type") == "audio/wav" &&
-                      r.headers.at("x-amz-meta-test") == "signed" && r.body.size() == 48 &&
-                      r.body.substr(0, 4) == "RIFF",
-                  "signed headers and WAV body");
-            return json({});
+            api_request(r, "POST", "upload_voice_chunk");
+            prefix = Json::parse(r.body);
+            check(prefix.at("recordingId").get<std::string>().size() == 36 &&
+                      prefix.at("offset") == 0 && prefix.at("preSkip") == 312 &&
+                      prefix.at("packets").size() == 250 && !prefix.contains("samples"),
+                  "five seconds uploaded before seal");
+            for (const auto &p : prefix.at("packets"))
+                check_opus_packet(p.get<std::string>());
+            return Response{0, "", true};
         },
         [&](const Request &r) {
-            api_request(r, "POST", "complete_voice_upload");
-            check(Json::parse(r.body).at("id") == clip_id, "complete uploaded file");
-            return json({{"id", clip_id}});
+            api_request(r, "POST", "upload_voice_chunk");
+            check(Json::parse(r.body) == prefix, "replay unacknowledged prefix exactly");
+            return json({{"offset", 250}});
+        },
+        [&](const Request &r) {
+            api_request(r, "POST", "upload_voice_chunk");
+            tail = Json::parse(r.body);
+            check(tail.at("recordingId") == prefix.at("recordingId") && tail.at("offset") == 250 &&
+                      tail.at("packets").size() == 2 && tail.at("samples") == 80300 &&
+                      tail.at("preSkip") == 312,
+                  "flush delay and preserve partial frame length");
+            return Response{0, "", true};
+        },
+        [&](const Request &r) {
+            api_request(r, "POST", "upload_voice_chunk");
+            check(Json::parse(r.body) == tail, "lost receipt replays only the tail");
+            return json({{"offset", 252}, {"fileId", clip_id}});
         },
         [&](const Request &r) {
             api_request(r, "POST", "send_chat_message");
@@ -621,9 +640,78 @@ void voice_message_test() {
         },
     });
     auto c = f.client();
-    auto uploaded = c.upload_voice({42, -42});
+    okou::VoiceRecording voice;
+    std::vector<std::int16_t> pcm(80300);
+    for (std::size_t i = 0; i < pcm.size(); ++i)
+        pcm[i] = i % 64 < 32 ? 1500 : -1500;
+    check(!voice.append(pcm.data(), 79999), "hold incomplete batch");
+    check(voice.append(pcm.data() + 79999, 1), "publish full batch");
+    throws([&] { voice.stage(c); }, "lost staging receipt");
+    voice.append(pcm.data() + 80000, 300);
+    check(voice.seal() == 80300, "capture continued after upload failed");
+    throws([&] { voice.finish(c); }, "lost final receipt");
+    const auto uploaded = voice.finish(c);
+    check(voice.finish(c) == uploaded, "reuse confirmed upload on send retry");
     check(uploaded == clip_id && !c.send_voice(thread_id, uploaded).uncertain,
           "voice upload accepted by chat");
+    f.server.finish();
+}
+void voice_discard_test() {
+    std::string recording;
+    Fixture f;
+    f.server.start({[&](const Request &r) {
+                        api_request(r, "POST", "upload_voice_chunk");
+                        const auto body = Json::parse(r.body);
+                        recording = body.at("recordingId");
+                        check(body.at("packets").size() == 250 && !body.contains("samples"),
+                              "stage only");
+                        return json({{"offset", 250}});
+                    },
+                    [&](const Request &r) {
+                        api_request(r, "POST", "upload_voice_chunk");
+                        check(Json::parse(r.body) == Json({{"recordingId", recording},
+                                                           {"offset", 250},
+                                                           {"packets", Json::array()},
+                                                           {"discard", true}}),
+                              "discard staged voice");
+                        return json({{"offset", 0}});
+                    }});
+    auto c = f.client();
+    std::vector<std::int16_t> pcm(80000);
+    okou::VoiceRecording short_clip;
+    short_clip.append(pcm.data(), 15999);
+    check(short_clip.seal() == 15999 && !short_clip.sealed(), "reject sub-second capture");
+    throws([&] { short_clip.finish(c); }, "cannot upload short voice");
+    short_clip.discard(c);
+    okou::VoiceRecording voice;
+    voice.append(pcm.data(), pcm.size());
+    voice.stage(c);
+    voice.discard(c);
+    f.server.finish();
+}
+
+void voice_receipt_test() {
+    Fixture f;
+    f.server.start({
+        [](const Request &r) {
+            api_request(r, "POST", "upload_voice_chunk");
+            const auto body = Json::parse(r.body);
+            check(body.at("offset") == 0 && body.at("samples") == 16000 &&
+                      body.at("packets").size() == 51,
+                  "exact frame boundary flushes delay");
+            return json({{"offset", 50}, {"fileId", clip_id}});
+        },
+        [](const Request &) { return json({{"offset", 51}}); },
+        [](const Request &) { return json({{"offset", 51}, {"fileId", clip_id}}); },
+    });
+    auto c = f.client();
+    okou::VoiceRecording voice;
+    std::vector<std::int16_t> pcm(16000);
+    voice.append(pcm.data(), pcm.size());
+    voice.seal();
+    throws([&] { voice.finish(c); }, "reject wrong offset");
+    throws([&] { voice.finish(c); }, "reject missing file ID");
+    check(voice.finish(c) == clip_id, "retry after invalid receipts");
     f.server.finish();
 }
 void token_test() {
@@ -671,6 +759,8 @@ int main() {
         send_rejection_test();
         uncertain_absence_test();
         voice_message_test();
+        voice_discard_test();
+        voice_receipt_test();
         voice_history_test();
         token_test();
         security_test();

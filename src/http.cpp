@@ -169,15 +169,8 @@ HttpResponse Http::request(const std::string &method, const std::string &url, st
         if (method != "POST" || !mcp)
             throw HttpError(0, "Okou access tokens require the MCP endpoint");
     }
-    if (method == "PUT" && !local_fixture) {
-        // Voice uploads use the R2 S3 API URL signed by prepare_voice_upload.
-        constexpr std::string_view suffix = ".r2.cloudflarestorage.com";
-        const auto port = part(CURLUPART_PORT);
-        if (host.size() <= suffix.size() ||
-            host.compare(host.size() - suffix.size(), suffix.size(), suffix) != 0 ||
-            (!port.empty() && port != "443"))
-            throw HttpError(0, "Voice uploads require an R2 endpoint");
-    }
+    if (method == "PUT")
+        throw HttpError(0, "Direct uploads are not supported");
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
     if (!curl)
         throw HttpError(0, "HTTP initialization failed");

@@ -20,7 +20,7 @@ case "$(uname -m):$expected_arch" in
 esac
 [[ $(dpkg-deb --field "$package" Pre-Depends) == libasound2-plugins ]]
 dependencies=$(dpkg-deb --field "$package" Depends)
-for dependency in ca-certificates fonts-noto-cjk python3; do
+for dependency in ca-certificates fonts-noto-cjk python3 libopus0; do
   grep -Eq "(^|,)[[:space:]]*${dependency}([[:space:]]*\\([^)]*\\))?[[:space:]]*(,|$)" <<< "$dependencies"
 done
 for installed in okou okou-zero; do

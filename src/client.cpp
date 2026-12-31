@@ -557,26 +557,23 @@ bool Client::has_pending_send(const std::string &thread_id) const {
         invalid();
     return !pending.is_null();
 }
-std::string Client::upload_voice(const std::vector<std::int16_t> &pcm) {
-    constexpr auto limit = 25U * 1024U * 1024U;
-    constexpr auto mime = "audio/wav";
-    if (pcm.empty() || pcm.size() > (limit - 44) / sizeof(std::int16_t))
-        throw std::runtime_error("Recording must contain audio and fit within 25 MiB");
-    auto audio = wav(pcm);
-    auto prepared =
-        tool("prepare_voice_upload", {{"filename", "recording.wav"}, {"size", audio.size()}});
-    auto id = str(prepared, "id");
-    auto url = str(prepared, "uploadUrl");
-    if (!is_uuid(id) || url.empty())
+std::string Client::upload_voice_chunk(const Json &chunk) {
+    const auto response = tool("upload_voice_chunk", chunk);
+    const auto expected = chunk.contains("discard")
+                              ? 0
+                              : chunk.at("offset").get<std::size_t>() + chunk.at("packets").size();
+    if (!response.contains("offset") || !response["offset"].is_number_integer() ||
+        response["offset"] != expected)
         invalid();
-    auto headers =
-        prepared.value("uploadHeaders", Json::object()).get<std::map<std::string, std::string>>();
-    headers["Content-Type"] = mime;
-    std::string_view bytes(reinterpret_cast<const char *>(audio.data()), audio.size());
-    success(http_.request("PUT", url, bytes, "", headers));
-    if (str(tool("complete_voice_upload", {{"id", id}}), "id") != id)
+    if (chunk.contains("samples")) {
+        auto id = str(response, "fileId");
+        if (!is_uuid(id))
+            invalid();
+        return id;
+    }
+    if (response.contains("fileId"))
         invalid();
-    return id;
+    return {};
 }
 
 SendResult Client::send_voice(const std::string &thread_id, const std::string &file_id) {

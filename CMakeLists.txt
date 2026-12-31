@@ -25,6 +25,7 @@ find_package(ZLIB REQUIRED)
 find_package(nlohmann_json 3.10 REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(ALSA REQUIRED IMPORTED_TARGET alsa)
+pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
 pkg_check_modules(PULSE REQUIRED IMPORTED_TARGET libpulse)
 find_package(Freetype REQUIRED)
 
@@ -43,11 +44,11 @@ if(NOT ixwebsocket_POPULATED)
   add_subdirectory(${ixwebsocket_SOURCE_DIR} ${ixwebsocket_BINARY_DIR} EXCLUDE_FROM_ALL)
 endif()
 
-add_library(okou_core STATIC src/diagnostics.cpp src/http.cpp src/auth.cpp src/config.cpp src/client.cpp src/audio.cpp src/realtime.cpp src/update_process.cpp)
+add_library(okou_core STATIC src/diagnostics.cpp src/http.cpp src/auth.cpp src/config.cpp src/client.cpp src/audio.cpp src/voice.cpp src/realtime.cpp src/update_process.cpp)
 target_include_directories(okou_core PUBLIC include "${CMAKE_CURRENT_BINARY_DIR}/generated" PRIVATE src)
 target_compile_definitions(okou_core PUBLIC OKOU_ZERO_VERSION="${PROJECT_VERSION}")
 target_link_libraries(okou_core PUBLIC nlohmann_json::nlohmann_json Threads::Threads
-  CURL::libcurl OpenSSL::Crypto ixwebsocket PkgConfig::ALSA)
+  CURL::libcurl OpenSSL::Crypto ixwebsocket PkgConfig::ALSA PkgConfig::OPUS)
 target_compile_options(okou_core PRIVATE -Wall -Wextra -Wpedantic)
 
 set(LV_BUILD_CONF_PATH "${CMAKE_CURRENT_SOURCE_DIR}/config/lv_conf.h" CACHE PATH "" FORCE)

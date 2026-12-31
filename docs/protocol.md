@@ -4,9 +4,9 @@
 
 All authenticated Okou chat operations use `POST https://api.okou.ai/mcp`. This
 is the only production endpoint that receives an Okou bearer authorization header.
-The device uploads WAVs to an HTTPS Cloudflare R2 endpoint returned by `prepare_voice_upload`.
-Snapshot downloads use signed GET URLs supplied by MCP. File transfers
-carry no Okou access token and do not follow redirects.
+Voice uploads use the same MCP endpoint and `okou:chat:send` scope.
+Snapshot downloads use signed GET URLs supplied by MCP. They carry no Okou
+access token and do not follow redirects.
 
 Device sign-in, token renewal and revocation use the [OAuth endpoints](auth-setup.md).
 Realtime delivery uses Ably. The standalone package checks GitHub for
@@ -50,11 +50,21 @@ single short Enter tap is ignored. Press Esc to discard. Recordings shorter than
 one second are skipped without uploading. The waveform uses the captured sample
 peaks.
 
-1. Call `prepare_voice_upload` with the WAV filename and byte count.
-2. PUT the audio to the signed URL with its upload headers and call `complete_voice_upload`.
+1. Encode mono 20 ms Opus packets at 32 kbit/s. While recording, call
+   `upload_voice_chunk` with a fresh `recordingId` for the clip, `offset` starting
+   at zero, 250 base64 `packets` and the encoder delay in 48 kHz units (`preSkip`).
+   The engine sends one batch at a time. Capture continues during network I/O.
+2. Advance only to the acknowledged packet offset. On Send, flush the encoder
+   and include the unpadded 16 kHz sample count (`samples`) with the last batch.
+   Validate the returned offset and `fileId` before submitting the message.
 3. Call `send_chat_message` with the fixed thread ID, a durable `clientEventId`
    and a version-1 `userMessage`. Its voice part carries the clip file ID and its
    additional-info part describes the handheld reader.
+
+A failed batch stays in memory. Send drains the queue, and Ctrl+R retries a
+failed submission with the same unacknowledged batch or a completed file ID.
+Esc stops capture and sends `discard: true` with an empty packet list for an
+unfinished upload. Abandoned batches expire after one hour of inactivity.
 
 Before submission the client persists the event ID in the existing private
 account- and thread-scoped ledger. A matching successful response clears the reservation. Definite
