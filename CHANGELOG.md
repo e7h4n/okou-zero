@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/e7h4n/okou-zero/compare/v0.4.0...v0.5.0) (2026-12-31)
+
+
+### Features
+
+* stream Cardputer Zero voice recordings over MCP ([#41](https://github.com/e7h4n/okou-zero/issues/41)) ([7a1644a](https://github.com/e7h4n/okou-zero/commit/7a1644a78cd555392f45155c7e9250461caa574d))
+
 ## [0.4.0](https://github.com/e7h4n/okou-zero/compare/v0.3.0...v0.4.0) (2026-12-04)
 
 
